@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <functional>
 #include <type_traits>
@@ -954,6 +955,50 @@ static inline bool dispatch_to_loop_scan_kernel(
   return false;
 }
 
+template <ScanType Type>
+static inline bool dispatch_to_loop_scan_kernel(
+    const int64_t problem,
+    const int64_t stride,
+    const int64_t batch) {
+  if constexpr (Type != INCLUSIVE_TYPE) {
+    return false;
+  }
+  if (stride > 1) {
+    return false;
+  }
+
+  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
+  const int64_t xve_count = static_cast<int64_t>(dev_prop->gpu_eu_count);
+  if (batch >= xve_count) {
+    return true;
+  }
+
+  // Approximate segment_scan's 1-pass work-group span along problem using
+  // device max_work_group_size as an upper bound for BatchKernelConfig.
+  // When a row fits in one work-group, 1-pass segment_scan avoids extra kernel
+  // launches and beats serial loop_scan once problem exceeds two subgroups.
+  constexpr int64_t kSubGroupSize = 32;
+  const int64_t max_wg = static_cast<int64_t>(dev_prop->max_work_group_size);
+  const int64_t max_rows_per_wg = std::max<int64_t>(1, max_wg / kSubGroupSize);
+  const int64_t rows_per_wg = batch >= max_rows_per_wg
+      ? max_rows_per_wg
+      : static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(batch)));
+  const int64_t problem_wg = std::max(kSubGroupSize, max_wg / rows_per_wg);
+  if (problem <= problem_wg) {
+    return problem <= 2 * kSubGroupSize;
+  }
+
+  // For batch < xve_count with multi-pass segment_scan, compare 1-pass
+  // loop_scan (chunks serial 32-element subgroup iterations across batch XVEs)
+  // against 2-pass segment_scan (batch * chunks / xve_count parallel waves plus
+  // kExtraLaunchChunks serial-chunk equivalents for the extra kernel launch):
+  //   chunks <= (batch * chunks) / xve_count + kExtraLaunchChunks
+  //   <=> chunks * (xve_count - batch) <= kExtraLaunchChunks * xve_count
+  constexpr int64_t kExtraLaunchChunks = 16;
+  const int64_t chunks = at::ceil_div(problem, kSubGroupSize);
+  return chunks <= (kExtraLaunchChunks * xve_count) / (xve_count - batch);
+}
+
 template <class SSConfig, bool TrivialIdxCal = false>
 static inline void accumulate_carrier(const SSConfig& cfg) {
   TORCH_CHECK(
@@ -1221,7 +1266,7 @@ void scan(
   int64_t stride = input_info.innerSize(dim_after_collapse);
   int64_t problem = input_info.sizes[dim_after_collapse];
 
-  if (dispatch_to_loop_scan_kernel(problem, stride, batch)) {
+  if (dispatch_to_loop_scan_kernel<Type>(problem, stride, batch)) {
     using value_t = std::remove_const_t<scalar_t>;
     if constexpr (std::is_same_v<BinaryFunction, std::plus<value_t>>) {
       // Sum in opmath precision; std::plus<value_t> would round each partial
